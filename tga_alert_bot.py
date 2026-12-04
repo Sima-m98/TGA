@@ -328,9 +328,8 @@ def evaluate(df):
     }
 
 
-# Rules that must ALL agree for a 1H "Golden" market.
-# Structure and UT Bot were removed (they lagged too much). Add "Structure" / "UTBot" back here to restore them.
-GOLDEN_KEYS = ["MACD", "RTI", "OscAlign", "Supertrend", "LinReg"]
+# Your 7 rules: ALL must agree for a 1H "Golden" market (this is the version that worked correctly).
+GOLDEN_KEYS = ["Structure", "MACD", "RTI", "OscAlign", "Supertrend", "UTBot", "LinReg"]
 
 
 def golden_state(r):
