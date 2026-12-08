@@ -41,7 +41,8 @@ SYMBOLS = {
 }
 EMA_FAST, EMA_SLOW, ATR_LEN = 8, 21, 14
 MIN_GAP_ATR = 0.0        # EMA8-EMA21 gap must be at least this many ATRs (0 = plain cross, filter off)
-MACD_FAST, MACD_SLOW, MACD_SIG = 12, 26, 9
+MACD_1H = (12, 26, 9)     # Alert 1 (1H)
+MACD_15M = (8, 17, 9)     # Alert 2 (15m)
 RTI_LEN, RTI_SENS, RTI_SIG = 100, 95, 20
 NOTIFY_LOST = True       # also message when the alignment is lost
 ALERT_1H = True          # Alert 1: the three conditions on the 1H chart
@@ -92,7 +93,7 @@ def rti_series(close, length=RTI_LEN, sens=RTI_SENS, sig_len=RTI_SIG):
     return rti, ema(rti, sig_len)
 
 
-def compute(df):
+def compute(df, macd_cfg):
     """Per-candle direction series (+1 bullish / -1 bearish / 0 none) for each rule and the combined state."""
     close = df["close"]
     e_fast, e_slow = ema(close, EMA_FAST), ema(close, EMA_SLOW)
@@ -101,8 +102,9 @@ def compute(df):
     cross[(e_fast > e_slow) & (gap >= MIN_GAP_ATR)] = 1
     cross[(e_fast < e_slow) & (gap <= -MIN_GAP_ATR)] = -1
 
-    macd_line = ema(close, MACD_FAST) - ema(close, MACD_SLOW)
-    hist = macd_line - ema(macd_line, MACD_SIG)
+    m_fast, m_slow, m_sig = macd_cfg
+    macd_line = ema(close, m_fast) - ema(close, m_slow)
+    hist = macd_line - ema(macd_line, m_sig)
     macd = pd.Series(0, index=df.index)
     macd[hist > 0] = 1
     macd[hist < 0] = -1
@@ -135,8 +137,8 @@ def label(v):
 
 # ───────────── Data + Telegram ─────────────
 TFS = [
-    {"id": "1H",  "interval": "1h",  "step": timedelta(hours=1),    "no": 1, "prefix": ""},
-    {"id": "15m", "interval": "15m", "step": timedelta(minutes=15), "no": 2, "prefix": "15m|"},
+    {"id": "1H",  "interval": "1h",  "step": timedelta(hours=1),    "no": 1, "prefix": "",     "macd": MACD_1H},
+    {"id": "15m", "interval": "15m", "step": timedelta(minutes=15), "no": 2, "prefix": "15m|", "macd": MACD_15M},
 ]
 
 
@@ -230,7 +232,7 @@ def check_all():
                 if df is None:
                     print(f"{name} {tf['id']}: no usable data, skipped")
                     continue
-                c = compute(df)
+                c = compute(df, tf["macd"])
                 raw = label(c["state"].iloc[-1])
                 if tf["id"] == "1H":
                     h_state = raw
@@ -252,7 +254,7 @@ def check_all():
                     since = first_close.to_pydatetime().astimezone(LOCAL_TZ)
                     arrow = "▲ BULLISH" if new == "bull" else "▼ BEARISH"
                     txt = (f"🟡 [Alert {tf['no']} · {tf['id']}] {name} {arrow} alignment\n"
-                           f"EMA {EMA_FAST}/{EMA_SLOW} cross, MACD histogram {'green' if new == 'bull' else 'red'}, RTI {new}.\n"
+                           f"EMA {EMA_FAST}/{EMA_SLOW} cross, MACD {'/'.join(map(str, tf['macd']))} histogram {'green' if new == 'bull' else 'red'}, RTI {new}.\n"
                            f"Aligned since {since:%a %d %b %H:%M} Palestine time ({ago(age)} ago, {n} candle{'s' if n > 1 else ''}).")
                     if send(txt):
                         state[key] = new
@@ -277,7 +279,7 @@ def status_report():
                 if df is None:
                     lines.append(f"{name} {tf['id']}: no data")
                     continue
-                c = compute(df)
+                c = compute(df, tf["macd"])
                 lines.append(f"{name} {tf['id']}: {label(c['state'].iloc[-1]).upper()} | EMA{a(c['cross'].iloc[-1])} "
                              f"MACD{a(c['macd'].iloc[-1])} RTI{a(c['rti'].iloc[-1])} | "
                              f"hist {c['hist'].iloc[-1]:.5f} | RTI {c['rti_val'].iloc[-1]:.1f}/{c['rti_sig'].iloc[-1]:.1f}")
