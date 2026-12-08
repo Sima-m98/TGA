@@ -1,14 +1,14 @@
 """
-1H alignment alert bot (simple version)
----------------------------------------
-Sends a Telegram message when, on the 1H chart, ALL THREE agree:
+Alignment alert bot: Alert 1 = 1H chart, Alert 2 = 15m chart
+-------------------------------------------------------------
+Sends a Telegram message when, on the chosen chart, ALL THREE agree:
   1. EMA cross:  EMA 8 vs EMA 21  (ATR 14 optional gap filter, off by default)
   2. MACD 12/26/9 histogram is green (above zero) / red (below zero)
   3. RTI (Zeiierman, 100/95/20): above 50 and above its signal line / below both
 Bullish needs all three bullish. Bearish is the mirror image. Nothing else is checked.
 
 Run:
-    python tga_alert_bot.py --once    # one check (used by GitHub Actions)
+    python tga_alert_bot.py --once    # one check of both alerts (used by GitHub Actions)
     python tga_alert_bot.py --status  # show each rule per symbol and send it to Telegram
     python tga_alert_bot.py --test    # send a test Telegram message
     python tga_alert_bot.py           # loop forever, checks every hour
@@ -19,6 +19,8 @@ import os
 import sys
 import time
 from datetime import datetime, timedelta, timezone
+
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -42,6 +44,15 @@ MIN_GAP_ATR = 0.0        # EMA8-EMA21 gap must be at least this many ATRs (0 = p
 MACD_FAST, MACD_SLOW, MACD_SIG = 12, 26, 9
 RTI_LEN, RTI_SENS, RTI_SIG = 100, 95, 20
 NOTIFY_LOST = True       # also message when the alignment is lost
+ALERT_1H = True          # Alert 1: the three conditions on the 1H chart
+ALERT_15M = True         # Alert 2: the same three conditions on the 15m chart
+REQUIRE_1H_FOR_15M = False   # True = Alert 2 only fires while the 1H alignment points the same way
+# Quiet hours (Palestine time): no messages inside this window.
+# A new alignment that begins overnight is NOT lost: if it is still active when quiet hours end,
+# you get the alert in the first run after that. Alignments that appear and vanish overnight stay silent.
+QUIET_ENABLED = True
+QUIET_START, QUIET_END = 21, 6      # 21:00 to 06:00
+LOCAL_TZ = ZoneInfo("Asia/Hebron")  # Palestine time (handles winter/summer clock changes)
 STATE_FILE = "tga_state.json"
 MIN_BARS = 200
 # ──────────────────────────────────────
@@ -123,22 +134,28 @@ def label(v):
 
 
 # ───────────── Data + Telegram ─────────────
-def fetch_1h(ticker):
+TFS = [
+    {"id": "1H",  "interval": "1h",  "step": timedelta(hours=1),    "no": 1, "prefix": ""},
+    {"id": "15m", "interval": "15m", "step": timedelta(minutes=15), "no": 2, "prefix": "15m|"},
+]
+
+
+def fetch(ticker, tf):
     import yfinance as yf
 
-    df = yf.download(ticker, period="60d", interval="1h", auto_adjust=False, progress=False)
+    df = yf.download(ticker, period="60d", interval=tf["interval"], auto_adjust=False, progress=False)
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df.rename(columns=str.lower)[["open", "high", "low", "close"]].dropna()
-    if len(df) and df.index[-1] + timedelta(hours=1) > pd.Timestamp.now(tz=timezone.utc):
+    if len(df) and df.index[-1] + tf["step"] > pd.Timestamp.now(tz=timezone.utc):
         df = df.iloc[:-1]  # drop the candle that is still forming
     return df
 
 
-def get_data(ticker):
+def get_data(ticker, tf):
     for tk in (ticker if isinstance(ticker, list) else [ticker]):
         try:
-            df = fetch_1h(tk)
+            df = fetch(tk, tf)
         except Exception as e:
             print(f"  {tk} failed ({e})")
             continue
@@ -177,6 +194,20 @@ def save_state(s):
         json.dump(s, f)
 
 
+def now_utc():
+    return datetime.now(timezone.utc)
+
+
+def in_quiet_hours(now=None):
+    if not QUIET_ENABLED:
+        return False
+    local = (now or now_utc()).astimezone(LOCAL_TZ)
+    h = local.hour + local.minute / 60
+    if QUIET_START > QUIET_END:
+        return h >= QUIET_START or h < QUIET_END
+    return QUIET_START <= h < QUIET_END
+
+
 def ago(delta):
     mins = int(delta.total_seconds() // 60)
     return f"{mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"{mins}m"
@@ -185,62 +216,81 @@ def ago(delta):
 # ───────────── Main logic ─────────────
 def check_all():
     state = load_state()
+    quiet = in_quiet_hours()
+    if quiet:
+        print("Quiet hours: new alerts are held until they end.")
     for name, ticker in SYMBOLS.items():
-        try:
-            df = get_data(ticker)
-            if df is None:
-                print(f"{name}: no usable data, skipped")
+        h_state = None  # 1H result, used if Alert 2 is set to require it
+        for tf in TFS:
+            alerting = ALERT_1H if tf["id"] == "1H" else ALERT_15M
+            if not alerting and not (tf["id"] == "1H" and ALERT_15M and REQUIRE_1H_FOR_15M):
                 continue
-            c = compute(df)
-            new = label(c["state"].iloc[-1])
-            old = state.get(name, "none")
-            print(f"{datetime.now():%H:%M} {name}: {new} | EMA {label(c['cross'].iloc[-1])} MACD {label(c['macd'].iloc[-1])} RTI {label(c['rti'].iloc[-1])}")
-            if new == old:
-                continue
-            if new in ("bull", "bear"):
-                n = run_length(c["state"])
-                first_close = df.index[-n] + timedelta(hours=1)
-                age = pd.Timestamp.now(tz=timezone.utc) - first_close
-                arrow = "▲ BULLISH" if new == "bull" else "▼ BEARISH"
-                txt = (f"🟡 {name}: 1H {arrow} alignment\n"
-                       f"EMA {EMA_FAST}/{EMA_SLOW} cross, MACD histogram {'green' if new == 'bull' else 'red'}, RTI {new}.\n"
-                       f"Aligned since {first_close:%a %d %b %H:%M} UTC ({ago(age)} ago, {n} candle{'s' if n > 1 else ''}).")
-                if send(txt):
-                    state[name] = new
+            try:
+                df = get_data(ticker, tf)
+                if df is None:
+                    print(f"{name} {tf['id']}: no usable data, skipped")
+                    continue
+                c = compute(df)
+                raw = label(c["state"].iloc[-1])
+                if tf["id"] == "1H":
+                    h_state = raw
+                if not alerting:
+                    continue
+                new = "none" if (tf["id"] == "15m" and REQUIRE_1H_FOR_15M and raw != h_state) else raw
+                key = tf["prefix"] + name
+                old = state.get(key, "none")
+                print(f"{datetime.now():%H:%M} {name} {tf['id']}: {new} | EMA {label(c['cross'].iloc[-1])} MACD {label(c['macd'].iloc[-1])} RTI {label(c['rti'].iloc[-1])}")
+                if new == old:
+                    continue
+                if new in ("bull", "bear"):
+                    if quiet:
+                        print(f"{name} {tf['id']}: {new} held (quiet hours), state not updated")
+                        continue
+                    n = run_length(c["state"])
+                    first_close = df.index[-n] + tf["step"]
+                    age = pd.Timestamp.now(tz=timezone.utc) - first_close
+                    since = first_close.to_pydatetime().astimezone(LOCAL_TZ)
+                    arrow = "▲ BULLISH" if new == "bull" else "▼ BEARISH"
+                    txt = (f"🟡 [Alert {tf['no']} · {tf['id']}] {name} {arrow} alignment\n"
+                           f"EMA {EMA_FAST}/{EMA_SLOW} cross, MACD histogram {'green' if new == 'bull' else 'red'}, RTI {new}.\n"
+                           f"Aligned since {since:%a %d %b %H:%M} Palestine time ({ago(age)} ago, {n} candle{'s' if n > 1 else ''}).")
+                    if send(txt):
+                        state[key] = new
+                    else:
+                        print(f"{name} {tf['id']}: alert NOT delivered, will retry next run")
                 else:
-                    print(f"{name}: alert NOT delivered, will retry next run")
-            else:
-                if NOTIFY_LOST and old in ("bull", "bear"):
-                    send(f"⚪ {name}: 1H alignment lost (was {old}).")
-                state[name] = new
-        except Exception as e:
-            print(f"{name}: error {e}")
+                    if NOTIFY_LOST and old in ("bull", "bear") and not quiet:
+                        send(f"⚪ [Alert {tf['no']} · {tf['id']}] {name}: alignment lost (was {old}).")
+                    state[key] = new
+            except Exception as e:
+                print(f"{name} {tf['id']}: error {e}")
     save_state(state)
 
 
 def status_report():
     lines = []
+    a = lambda v: "▲" if v == 1 else "▼" if v == -1 else "–"
     for name, ticker in SYMBOLS.items():
-        try:
-            df = get_data(ticker)
-            if df is None:
-                lines.append(f"{name}: no data")
-                continue
-            c = compute(df)
-            a = lambda v: "▲" if v == 1 else "▼" if v == -1 else "–"
-            lines.append(f"{name}: {label(c['state'].iloc[-1]).upper()} | EMA{a(c['cross'].iloc[-1])} "
-                         f"MACD{a(c['macd'].iloc[-1])} RTI{a(c['rti'].iloc[-1])} | "
-                         f"hist {c['hist'].iloc[-1]:.5f} | RTI {c['rti_val'].iloc[-1]:.1f}/{c['rti_sig'].iloc[-1]:.1f}")
-        except Exception as e:
-            lines.append(f"{name}: error {e}")
-    text = "1H status (last closed candle)\n" + "\n".join(lines)
+        for tf in TFS:
+            try:
+                df = get_data(ticker, tf)
+                if df is None:
+                    lines.append(f"{name} {tf['id']}: no data")
+                    continue
+                c = compute(df)
+                lines.append(f"{name} {tf['id']}: {label(c['state'].iloc[-1]).upper()} | EMA{a(c['cross'].iloc[-1])} "
+                             f"MACD{a(c['macd'].iloc[-1])} RTI{a(c['rti'].iloc[-1])} | "
+                             f"hist {c['hist'].iloc[-1]:.5f} | RTI {c['rti_val'].iloc[-1]:.1f}/{c['rti_sig'].iloc[-1]:.1f}")
+            except Exception as e:
+                lines.append(f"{name} {tf['id']}: error {e}")
+    text = "Status (last closed candle)\n" + "\n".join(lines)
     print(text)
     send(text)
 
 
 def sleep_until_next_hour():
     now = datetime.now(timezone.utc)
-    nxt = (now + timedelta(hours=1)).replace(minute=1, second=30, microsecond=0)
+    nxt = (now.replace(minute=(now.minute // 15) * 15, second=30, microsecond=0) + timedelta(minutes=15, seconds=60))
     time.sleep(max(30, (nxt - now).total_seconds()))
 
 
